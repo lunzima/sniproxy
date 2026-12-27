@@ -1,5 +1,5 @@
 FROM --platform=${TARGETPLATFORM:-linux/amd64} golang:1.26-alpine
-LABEL maintainer="Ali Mosajjal <hi@n0p.me>"
+LABEL org.opencontainers.image.authors="Lunzima"
 
 ARG TARGETPLATFORM
 ARG BUILDPLATFORM

@@ -33,9 +33,9 @@ import (
 	_ "embed"
 	stdlog "log"
 
-	sniproxy "github.com/mosajjal/sniproxy/v2/pkg"
-	"github.com/mosajjal/sniproxy/v2/pkg/acl"
-	"github.com/mosajjal/sniproxy/v2/pkg/doh"
+	sniproxy "github.com/lunzima/sniproxy/v2/pkg"
+	"github.com/lunzima/sniproxy/v2/pkg/acl"
+	"github.com/lunzima/sniproxy/v2/pkg/doh"
 )
 
 var c sniproxy.Config
@@ -238,6 +238,7 @@ func main() {
 	}
 
 	c.UpstreamDNS = generalConfig.String("upstream_dns")
+	c.EDNSClientSubnet = generalConfig.String("edns_client_subnet")
 	if raw := generalConfig.Get("sni_dns_aliases"); raw != nil {
 		aliases := generalConfig.StringMap("sni_dns_aliases")
 		if entries, ok := raw.(map[string]any); !ok || len(entries) != len(aliases) {
@@ -249,6 +250,13 @@ func main() {
 	}
 	c.UpstreamDNSOverSocks5 = generalConfig.Bool("upstream_dns_over_socks5")
 	c.UpstreamSOCKS5 = generalConfig.String("upstream_socks5")
+	transparentConfig := k.Cut("transparent")
+	c.Transparent.Enabled = transparentConfig.Bool("enabled")
+	c.Transparent.TCPListen = transparentConfig.String("tcp_listen")
+	c.Transparent.UDPListen = transparentConfig.String("udp_listen")
+	c.Transparent.UDPIdleTimeout = transparentConfig.Duration("udp_idle_timeout")
+	c.Transparent.UDPMaxSessions = transparentConfig.Int("udp_max_sessions")
+	c.Transparent.TCPMaxConnections = transparentConfig.Int("tcp_max_connections")
 	c.BindDNSOverUDP = generalConfig.String("bind_dns_over_udp")
 	c.BindDNSOverTCP = generalConfig.String("bind_dns_over_tcp")
 	c.BindDNSOverTLS = generalConfig.String("bind_dns_over_tls")
@@ -262,12 +270,13 @@ func main() {
 	c.Interface = generalConfig.String("interface")
 	c.PreferredVersion = generalConfig.String("preferred_version")
 
+	preferredVersion := sniproxy.ParseIPVersion(c.PreferredVersion)
 	// if preferred version is ipv6only, we don't need to check for ipv4 public ip
-	if c.PreferredVersion != "ipv6only" {
+	if preferredVersion != sniproxy.IPVersionIPv6Only {
 		c.PublicIPv4 = publicIP(generalConfig.String("public_ipv4"), sniproxy.GetPublicIPv4, "IPv4")
 	}
 	// if preferred version is ipv4only, we don't need to check for ipv6 public ip
-	if c.PreferredVersion != "ipv4only" {
+	if preferredVersion != sniproxy.IPVersionIPv4Only {
 		c.PublicIPv6 = publicIP(generalConfig.String("public_ipv6"), sniproxy.GetPublicIPv6, "IPv6")
 	}
 
@@ -278,7 +287,7 @@ func main() {
 		return
 	}
 
-	c.BindPrometheus = generalConfig.String("prometheus")
+	c.BindPrometheus = generalConfig.String("bind_prometheus")
 	c.BindPprof = generalConfig.String("bind_pprof")
 	c.GoroutineLeakInterval = generalConfig.Duration("goroutine_leak_interval")
 	c.AllowConnToLocal = generalConfig.Bool("allow_conn_to_local")
@@ -307,7 +316,6 @@ func main() {
 		p := prometheusmetrics.NewPrometheusProvider(metrics.DefaultRegistry, "sniproxy", c.PublicIPv4, prometheus.DefaultRegisterer, 1*time.Second)
 		go p.UpdatePrometheusMetrics()
 		go func() {
-			http.Handle("/metrics", promhttp.Handler())
 			logger.Info().Str(
 				"address", c.BindPrometheus,
 			).Msg("starting metrics server")
@@ -375,19 +383,6 @@ func main() {
 		go sniproxy.WatchGoroutineLeaks(ctx, c.GoroutineLeakInterval, leaked, logger)
 	}
 
-	// generate self-signed certificate if not provided.
-	if c.TLSCert == "" && c.TLSKey == "" {
-		// generate a random 16 char string as hostname
-		hostname := uuid.NewString()[:16]
-		logger.Info().Msg("certificate was not provided, generating a self signed cert in temp directory")
-		_, _, err := doh.GenerateSelfSignedCertKey(hostname, nil, nil, os.TempDir())
-		if err != nil {
-			logger.Fatal().Err(err).Msg("failed to generate self-signed certificate")
-		}
-		c.TLSCert = filepath.Join(os.TempDir(), hostname+".crt")
-		c.TLSKey = filepath.Join(os.TempDir(), hostname+".key")
-	}
-
 	// if the "interface" configuration is provided, sniproxy must translate the interface name to the IP addresses
 	// and add them to the source address list
 	if c.Interface != "" {
@@ -427,6 +422,29 @@ func main() {
 	if err := c.SetDNSClient(logger); err != nil {
 		logger.Error().Msgf("error setting up DNS client: %v", err)
 		return
+	}
+
+	if c.Transparent.Enabled {
+		if err := sniproxy.RunTransparent(&c, logger); err != nil {
+			logger.Error().Err(err).Msg("transparent proxy stopped with error")
+			return
+		}
+		acl.StopACLs(c.ACL)
+		logger.Info().Msg("shutdown complete")
+		return
+	}
+
+	// generate self-signed certificate if not provided.
+	if c.TLSCert == "" && c.TLSKey == "" {
+		// generate a random 16 char string as hostname
+		hostname := uuid.NewString()[:16]
+		logger.Info().Msg("certificate was not provided, generating a self signed cert in temp directory")
+		_, _, err := doh.GenerateSelfSignedCertKey(hostname, nil, nil, os.TempDir())
+		if err != nil {
+			logger.Fatal().Err(err).Msg("failed to generate self-signed certificate")
+		}
+		c.TLSCert = filepath.Join(os.TempDir(), hostname+".crt")
+		c.TLSKey = filepath.Join(os.TempDir(), hostname+".key")
 	}
 
 	// get a list of http and https binds

@@ -25,5 +25,5 @@ package doh
 
 const (
 	// UserAgent is the default User-Agent string for the HTTP client
-	UserAgent = "DNS-over-HTTPS (+https://github.com/mosajjal/sniproxy)"
+	UserAgent = "DNS-over-HTTPS (+https://github.com/lunzima/sniproxy)"
 )

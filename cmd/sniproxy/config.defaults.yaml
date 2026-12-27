@@ -8,6 +8,9 @@ general:
   # Upsteam DNS URI. examples: Upstream DNS URI. examples: udp://1.1.1.1:53, tcp://1.1.1.1:53, tcp-tls://1.1.1.1:853, https://dns.google/dns-query
   # NOTE: if you're using SOCKS, avoid using UDP for upstream DNS
   upstream_dns: udp://8.8.8.8:53
+  # Optional RFC 7871 EDNS Client Subnet prefix attached to upstream DNS queries.
+  # Accepts CIDR or a bare IP address; empty disables the option.
+  edns_client_subnet:
   # Optional TLS-only aliases for lookups via upstream_dns. Keep the original SNI.
   # An exact name takes priority over the longest matching wildcard.
   # sni_dns_aliases:
@@ -70,6 +73,15 @@ general:
   # by default, the logs are colored so they are not suited for logging to a file.
   # in order to disable colors, set NO_COLOR=true in the environment variables
   log_level: info
+
+transparent:
+  # TPROXY mode. When enabled the normal HTTP/HTTPS/DNS listeners are not started.
+  enabled: false
+  tcp_listen: "0.0.0.0:8443"
+  udp_listen: "0.0.0.0:8443"
+  udp_idle_timeout: 90s
+  udp_max_sessions: 4096
+  tcp_max_connections: 4096
 
 acl:
   # geoip filtering

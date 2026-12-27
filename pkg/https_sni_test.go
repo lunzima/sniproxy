@@ -187,6 +187,20 @@ func TestGetSNBlock_Malformed(t *testing.T) {
 	}
 }
 
+func TestGetSNBlock_ExtensionLengthOverflow(t *testing.T) {
+	// An SNI extension that claims 65535 bytes but only two bytes follow must
+	// be rejected, not sliced past the end of the record.
+	data := []byte{
+		0x00, 0x06, // extensions length
+		0x00, 0x00, // server_name extension type
+		0xff, 0xff, // extension length: 65535
+		0x00, 0x00, // only two bytes of extension data
+	}
+	if _, err := getSNBlock(data); err == nil {
+		t.Fatal("expected error for SN extension exceeding available data")
+	}
+}
+
 func TestGetSNIBlock_Empty(t *testing.T) {
 	_, err := getSNIBlock([]byte{})
 	if err == nil {
@@ -221,6 +235,15 @@ func TestGetSNIBlock_TooShortForLength(t *testing.T) {
 	if err == nil {
 		t.Error("expected error for SNI block too short")
 	}
+}
+
+func FuzzGetHostname(f *testing.F) {
+	f.Add(buildClientHello("example.com"))
+	f.Add([]byte{0x16, 0x03, 0x01, 0x00, 0x05, 0x01, 0x00, 0x00, 0x01, 0x00})
+	f.Add([]byte{0x16, 0x03, 0x01, 0x00, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		_, _ = GetHostname(data)
+	})
 }
 
 func BenchmarkGetHostname(b *testing.B) {

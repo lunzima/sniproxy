@@ -11,8 +11,9 @@ import (
 
 	rdns "github.com/folbricht/routedns"
 
+	"github.com/lunzima/sniproxy/v2/pkg/acl"
+	"github.com/lunzima/sniproxy/v2/pkg/ecs"
 	doqserver "github.com/mosajjal/doqd/pkg/server"
-	"github.com/mosajjal/sniproxy/v2/pkg/acl"
 	"github.com/rs/zerolog"
 	"github.com/txthinking/socks5"
 	"golang.org/x/net/proxy"
@@ -118,6 +119,9 @@ func (c *Config) pickSrcAddr(version string) net.IP {
 
 // PerformExternalAQuery performs an external DNS query for the given domain name.
 func (dnsc *DNSClient) PerformExternalAQuery(fqdn string, QType uint16) ([]dns.RR, error) {
+	if dnsc == nil {
+		return nil, fmt.Errorf("dns client is not initialized")
+	}
 	if !strings.HasSuffix(fqdn, ".") {
 		fqdn = fqdn + "."
 	}
@@ -126,10 +130,12 @@ func (dnsc *DNSClient) PerformExternalAQuery(fqdn string, QType uint16) ([]dns.R
 	msg.RecursionDesired = true
 	msg.SetQuestion(fqdn, QType)
 	msg.SetEdns0(DNSUDPSize, true)
-
-	if dnsc == nil {
-		return nil, fmt.Errorf("dns client is not initialized")
+	if dnsc.C != nil {
+		if err := ecs.Apply(&msg, dnsc.C.EDNSClientSubnet); err != nil {
+			return nil, fmt.Errorf("invalid edns_client_subnet: %w", err)
+		}
 	}
+
 	res, err := dnsc.Resolve(&msg, rdns.ClientInfo{})
 	if res == nil {
 		return nil, err

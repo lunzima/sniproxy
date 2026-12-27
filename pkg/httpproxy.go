@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mosajjal/sniproxy/v2/pkg/acl"
+	"github.com/lunzima/sniproxy/v2/pkg/acl"
 	"github.com/rs/zerolog"
 )
 

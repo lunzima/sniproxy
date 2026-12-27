@@ -9,7 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mosajjal/sniproxy/v2/pkg/acl"
+	"github.com/lunzima/sniproxy/v2/pkg/acl"
+	"github.com/lunzima/sniproxy/v2/pkg/ecs"
 	"github.com/rcrowley/go-metrics"
 	"github.com/rs/zerolog"
 	"github.com/txthinking/socks5"
@@ -53,6 +54,22 @@ func ParseIPVersion(s string) IPVersion {
 	}
 }
 
+// parsePreferredVersionStrict validates transparent-mode settings; empty means IPv6 preferred.
+func parsePreferredVersionStrict(s string) (IPVersion, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "any", "0", "ipv6", "6":
+		return IPVersionIPv6Preferred, true
+	case "ipv6only", "6only":
+		return IPVersionIPv6Only, true
+	case "ipv4", "4":
+		return IPVersionIPv4Preferred, true
+	case "ipv4only", "4only":
+		return IPVersionIPv4Only, true
+	default:
+		return IPVersionAny, false
+	}
+}
+
 // String returns the string representation of IPVersion
 func (v IPVersion) String() string {
 	switch v {
@@ -73,27 +90,29 @@ func (v IPVersion) String() string {
 
 // Config is the main runtime configuration for the proxy
 type Config struct {
-	PublicIPv4            string   `yaml:"public_ipv4"`
-	PublicIPv6            string   `yaml:"public_ipv6"`
-	UpstreamDNS           string   `yaml:"upstream_dns"`
-	UpstreamDNSOverSocks5 bool     `yaml:"upstream_dns_over_socks5"`
-	UpstreamSOCKS5        string   `yaml:"upstream_socks5"`
-	BindDNSOverUDP        string   `yaml:"bind_dns_over_udp"`
-	BindDNSOverTCP        string   `yaml:"bind_dns_over_tcp"`
-	BindDNSOverTLS        string   `yaml:"bind_dns_over_tls"`
-	BindDNSOverQuic       string   `yaml:"bind_dns_over_quic"`
-	TLSCert               string   `yaml:"tls_cert"`
-	TLSKey                string   `yaml:"tls_key"`
-	BindHTTP              string   `yaml:"bind_http"`
-	BindHTTPAdditional    []string `yaml:"bind_http_additional"`
-	BindHTTPListeners     []string `yaml:"-"` // compiled list of bind_http and bind_http_additional listen addresses
-	BindHTTPS             string   `yaml:"bind_https"`
-	BindHTTPSAdditional   []string `yaml:"bind_https_additional"`
-	BindHTTPSListeners    []string `yaml:"-"` // compiled list of bind_https and bind_https_additional listen addresses
-	Interface             string   `yaml:"interface"`
-	BindPrometheus        string   `yaml:"bind_prometheus"`
-	BindPprof             string   `yaml:"bind_pprof"`
-	AllowConnToLocal      bool     `yaml:"allow_conn_to_local"`
+	PublicIPv4            string            `yaml:"public_ipv4"`
+	PublicIPv6            string            `yaml:"public_ipv6"`
+	UpstreamDNS           string            `yaml:"upstream_dns"`
+	EDNSClientSubnet      string            `yaml:"edns_client_subnet"`
+	UpstreamDNSOverSocks5 bool              `yaml:"upstream_dns_over_socks5"`
+	UpstreamSOCKS5        string            `yaml:"upstream_socks5"`
+	BindDNSOverUDP        string            `yaml:"bind_dns_over_udp"`
+	BindDNSOverTCP        string            `yaml:"bind_dns_over_tcp"`
+	BindDNSOverTLS        string            `yaml:"bind_dns_over_tls"`
+	BindDNSOverQuic       string            `yaml:"bind_dns_over_quic"`
+	TLSCert               string            `yaml:"tls_cert"`
+	TLSKey                string            `yaml:"tls_key"`
+	BindHTTP              string            `yaml:"bind_http"`
+	BindHTTPAdditional    []string          `yaml:"bind_http_additional"`
+	BindHTTPListeners     []string          `yaml:"-"` // compiled list of bind_http and bind_http_additional listen addresses
+	BindHTTPS             string            `yaml:"bind_https"`
+	BindHTTPSAdditional   []string          `yaml:"bind_https_additional"`
+	BindHTTPSListeners    []string          `yaml:"-"` // compiled list of bind_https and bind_https_additional listen addresses
+	Interface             string            `yaml:"interface"`
+	BindPrometheus        string            `yaml:"bind_prometheus"`
+	BindPprof             string            `yaml:"bind_pprof"`
+	AllowConnToLocal      bool              `yaml:"allow_conn_to_local"`
+	Transparent           TransparentConfig `yaml:"transparent"`
 
 	// GoroutineLeakInterval enables the periodic goroutine leak check when
 	// non-zero. Each check forces a full GC, so keep it coarse.
@@ -138,6 +157,28 @@ const (
 // Validate checks if the configuration is valid and returns an error if it's not.
 // It ensures that at least one DNS binding is configured and other critical settings are valid.
 func (c *Config) Validate() error {
+	if _, err := ecs.Parse(c.EDNSClientSubnet); err != nil {
+		return fmt.Errorf("invalid edns_client_subnet %q: %w", c.EDNSClientSubnet, err)
+	}
+	if c.Transparent.Enabled {
+		if c.UpstreamDNS == "" {
+			return fmt.Errorf("upstream DNS server is required")
+		}
+		if c.UpstreamSOCKS5 != "" {
+			return fmt.Errorf("upstream_socks5 is not supported in transparent mode")
+		}
+		if c.PublicIPv4 == "" && c.PublicIPv6 == "" {
+			return fmt.Errorf("at least one public IP (IPv4 or IPv6) is required")
+		}
+		if err := c.Transparent.validate(); err != nil {
+			return err
+		}
+		if _, ok := parsePreferredVersionStrict(c.PreferredVersion); !ok {
+			return fmt.Errorf("invalid preferred_version %q", c.PreferredVersion)
+		}
+		return nil
+	}
+
 	if c.BindDNSOverUDP == "" && c.BindDNSOverTCP == "" && c.BindDNSOverTLS == "" && c.BindDNSOverQuic == "" {
 		return fmt.Errorf("at least one DNS binding (UDP, TCP, TLS, or QUIC) is required")
 	}

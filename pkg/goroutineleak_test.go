@@ -323,10 +323,10 @@ func TestUnexpectedLeaks(t *testing.T) {
 #	0xadc675	github.com/folbricht/routedns.(*Pipeline).start+0x115	/pipeline.go:87
 
 1 @ 0x49370a 0x41e94e
-#	0xbd13a4	github.com/mosajjal/sniproxy/v2/pkg.leakOneGoroutine.func1+0x24	/goroutineleak_test.go:49
+#	0xbd13a4	github.com/lunzima/sniproxy/v2/pkg.leakOneGoroutine.func1+0x24	/goroutineleak_test.go:49
 
 1 @ 0x49370a 0x41e94e
-#	0xbd13a4	github.com/mosajjal/sniproxy/v2/pkg.handleTLS.func2+0x24	/https.go:120
+#	0xbd13a4	github.com/lunzima/sniproxy/v2/pkg.handleTLS.func2+0x24	/https.go:120
 `
 
 	n, stacks := unexpectedLeaks(profile)

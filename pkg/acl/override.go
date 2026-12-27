@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/knadh/koanf"
-	dohserver "github.com/mosajjal/sniproxy/v2/pkg/doh"
+	dohserver "github.com/lunzima/sniproxy/v2/pkg/doh"
 	"github.com/rs/zerolog"
 	"inet.af/tcpproxy"
 )

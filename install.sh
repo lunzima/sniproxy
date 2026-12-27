@@ -3,7 +3,7 @@
 # This script is intended to be run on a fresh install of Debian or Redhat based systems
 # It will install sniproxy and its dependencies, and set it up as a systemd service
 # It will also configure the system to use sniproxy as the default DNS resolver
-# For more information, please visit https://github.com/mosajjal/sniproxy
+# For more information, please visit https://github.com/lunzima/sniproxy
 
 # Color codes
 GREEN='\033[0;32m'
@@ -117,12 +117,12 @@ yqPath="/opt/sniproxy/yq"
 
 # download sniproxy
 log "Fetching latest release information..."
-latest_tag=$(get_latest_release "mosajjal/sniproxy")
+latest_tag=$(get_latest_release "lunzima/sniproxy")
 if [ -z "$latest_tag" ]; then
     fail "Could not determine the latest release tag. check that github.com is reachable from this host"
 fi
 success "Latest release tag: $latest_tag"
-download_url="https://github.com/mosajjal/sniproxy/releases/download/$latest_tag/sniproxy-$latest_tag-$platform.tar.gz"
+download_url="https://github.com/lunzima/sniproxy/releases/download/$latest_tag/sniproxy-$latest_tag-$platform.tar.gz"
 log "Downloading sniproxy binary..."
 log "URL: $download_url"
 temp_file="/tmp/sniproxy.tar.gz"
@@ -285,7 +285,7 @@ publicIP=$(curl -s 4.ident.me)
 echo "sniproxy is now running, you can set up DNS in your clients to $publicIP"
 echo "you can check the status of sniproxy by running: sudo systemctl status sniproxy"
 echo "you can check the logs of sniproxy by running: sudo journalctl -u sniproxy"
-echo "some of the features of sniproxy are not covered by this script, please refer to the GitHub page for more information: github.com/mosajjal/sniproxy"
+echo "some of the features of sniproxy are not covered by this script, please refer to the GitHub page for more information: github.com/lunzima/sniproxy"
 
 echo "if journal shows empty, you might need to reboot the server, sniproxy is set up as a service so it should start automatically after reboot"
 

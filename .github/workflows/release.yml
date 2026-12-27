@@ -24,7 +24,7 @@ jobs:
             goos: windows
     steps:
       - uses: actions/checkout@v7
-      - uses: wangyoucao577/go-release-action@master
+      - uses: wangyoucao577/go-release-action@98282fb88d19e0d8c3aa8ae626eb10024ad77f6e # master
         env:
           CGO_ENABLED: 0 # support alpine
           # opt-in Go 1.26 experiments: runtime goroutine leak profile, and the
