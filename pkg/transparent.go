@@ -28,6 +28,8 @@ type TransparentConfig struct {
 	UDPIdleTimeout    time.Duration `yaml:"udp_idle_timeout"`
 	UDPMaxSessions    int           `yaml:"udp_max_sessions"`
 	TCPMaxConnections int           `yaml:"tcp_max_connections"`
+	TCPPassthrough    *bool         `yaml:"tcp_passthrough"`
+	UDPPassthrough    *bool         `yaml:"udp_passthrough"`
 }
 
 const (
@@ -39,6 +41,7 @@ const (
 	transparentDialAttemptTimeout = 3 * time.Second
 	transparentDialBudget         = 10 * time.Second
 	transparentHandshakeTimeout   = 15 * time.Second
+	transparentFirstByteTimeout   = time.Second
 	tcpCloseDrainTimeout          = 5 * time.Second
 )
 
@@ -60,6 +63,14 @@ func (t *TransparentConfig) applyDefaults() {
 	}
 }
 
+func (t *TransparentConfig) tcpPassthroughEnabled() bool {
+	return t.TCPPassthrough == nil || *t.TCPPassthrough
+}
+
+func (t *TransparentConfig) udpPassthroughEnabled() bool {
+	return t.UDPPassthrough == nil || *t.UDPPassthrough
+}
+
 func (t *TransparentConfig) validate() error {
 	if !t.Enabled {
 		return nil
@@ -77,6 +88,8 @@ func (t *TransparentConfig) validate() error {
 type addressResolver interface {
 	resolveDomainAddrs(domain string) (domainAddrs, error)
 }
+
+type tcpDialFunc func(targets []netip.Addr, port uint16) (net.Conn, netip.Addr, error)
 
 type transparentServer struct {
 	c     *Config
@@ -214,6 +227,10 @@ func (s *transparentServer) serveUDP() error {
 }
 
 func (s *transparentServer) handleTCP(conn net.Conn) {
+	s.handleTCPWithDialer(conn, s.dialUpstreamTCP)
+}
+
+func (s *transparentServer) handleTCPWithDialer(conn net.Conn, dial tcpDialFunc) {
 	defer func() { _ = conn.Close() }()
 	s.receivedTCP.Inc(1)
 
@@ -228,24 +245,36 @@ func (s *transparentServer) handleTCP(conn net.Conn) {
 	incoming := *bufPtr
 	defer tlsBufferPool.Put(bufPtr)
 
-	if err := conn.SetReadDeadline(time.Now().Add(tlsReadTimeout)); err != nil {
+	if err := conn.SetReadDeadline(time.Now().Add(transparentFirstByteTimeout)); err != nil {
 		s.log.Debug().Err(err).Msg("failed to set client hello deadline")
 		return
 	}
-	n, err := readClientHello(conn, incoming)
-	if err != nil {
-		s.rejected.Inc(1)
-		s.log.Debug().Err(err).Str("client", conn.RemoteAddr().String()).Msg("failed to read client hello")
-		return
-	}
+	// TLS clients speak first; a silent client is likely a server-first
+	// protocol on port 443, so only wait briefly for its first byte.
+	n, readErr := readClientHelloWithFirstByteHook(conn, incoming, func() error {
+		return conn.SetReadDeadline(time.Now().Add(tlsReadTimeout))
+	})
 	if err := conn.SetReadDeadline(time.Time{}); err != nil {
 		s.log.Debug().Err(err).Msg("failed to clear client hello deadline")
+		return
 	}
 
-	sni, err := GetHostname(incoming[:n])
-	if err != nil || !isValidFQDN(sni) {
-		s.rejected.Inc(1)
-		s.log.Debug().Err(err).Str("sni", sni).Msg("invalid tls sni")
+	// Only a recognized ClientHello with a usable SNI is eligible for target
+	// rewriting. Everything else goes to the original destination unchanged.
+	sni, sniErr := "", readErr
+	if readErr == nil {
+		sni, sniErr = GetHostname(incoming[:n])
+		if sniErr == nil && !isValidFQDN(sni) {
+			sniErr = errors.New("invalid sni fqdn")
+		}
+	}
+	if sniErr != nil {
+		if !s.c.Transparent.tcpPassthroughEnabled() {
+			s.rejected.Inc(1)
+			s.log.Debug().Err(sniErr).Str("client", conn.RemoteAddr().String()).Msg("non-tls tcp passthrough is disabled")
+			return
+		}
+		s.proxyOriginalTCP(conn, incoming[:n], origDst, dial, sniErr)
 		return
 	}
 
@@ -269,7 +298,7 @@ func (s *transparentServer) handleTCP(conn net.Conn) {
 		return
 	}
 
-	upstream, target, err := s.dialUpstreamTCP(targets, targetPort)
+	upstream, target, err := dial(targets, targetPort)
 	if err != nil {
 		s.cache.markFailure(cacheEntry)
 		s.rejected.Inc(1)
@@ -307,6 +336,31 @@ func (s *transparentServer) handleTCP(conn net.Conn) {
 	if !tlsConnected.Load() {
 		s.cache.markFailure(cacheEntry)
 	}
+}
+
+func (s *transparentServer) proxyOriginalTCP(conn net.Conn, prefix []byte, origDst netip.AddrPort, dial tcpDialFunc, reason error) {
+	if isSelf(s.c, origDst.Addr()) && !s.c.AllowConnToLocal {
+		s.rejected.Inc(1)
+		s.log.Debug().Str("original_destination", origDst.String()).Msg("tcp passthrough to local destination is disabled")
+		return
+	}
+	upstream, _, err := dial([]netip.Addr{origDst.Addr()}, origDst.Port())
+	if err != nil {
+		s.rejected.Inc(1)
+		s.log.Debug().Err(err).Str("original_destination", origDst.String()).Msg("failed to connect original destination for tcp passthrough")
+		return
+	}
+	defer func() { _ = upstream.Close() }()
+	if len(prefix) > 0 {
+		if _, err := upstream.Write(prefix); err != nil {
+			s.rejected.Inc(1)
+			s.log.Debug().Err(err).Str("original_destination", origDst.String()).Msg("failed to send initial bytes to original destination")
+			return
+		}
+	}
+	s.proxiedTCP.Inc(1)
+	s.log.Debug().Str("event", "tcp_passthrough").Str("original_destination", origDst.String()).Err(reason).Msg("forwarding tcp to original destination")
+	relayTCP(conn, upstream, nil)
 }
 
 func (s *transparentServer) tcpTargets(connInfo *acl.ConnInfo, sni string, origDst netip.AddrPort) ([]netip.Addr, uint16, *dnsCacheEntry, error) {
@@ -408,8 +462,12 @@ func relayTCP(client net.Conn, upstream net.Conn, watcher *tlsHandshakeWatcher) 
 		}
 		errCh <- err
 	}
-	clientReader := io.TeeReader(client, observeWriter{observe: watcher.observeClient})
-	serverReader := io.TeeReader(upstream, observeWriter{observe: watcher.observeServer})
+	var clientReader io.Reader = client
+	var serverReader io.Reader = upstream
+	if watcher != nil {
+		clientReader = io.TeeReader(client, observeWriter{observe: watcher.observeClient})
+		serverReader = io.TeeReader(upstream, observeWriter{observe: watcher.observeServer})
+	}
 	go copyDir(upstream, client, clientReader, false)
 	go copyDir(client, upstream, serverReader, true)
 	<-errCh

@@ -257,6 +257,10 @@ func main() {
 	c.Transparent.UDPIdleTimeout = transparentConfig.Duration("udp_idle_timeout")
 	c.Transparent.UDPMaxSessions = transparentConfig.Int("udp_max_sessions")
 	c.Transparent.TCPMaxConnections = transparentConfig.Int("tcp_max_connections")
+	tcpPassthrough := transparentConfig.Bool("tcp_passthrough")
+	udpPassthrough := transparentConfig.Bool("udp_passthrough")
+	c.Transparent.TCPPassthrough = &tcpPassthrough
+	c.Transparent.UDPPassthrough = &udpPassthrough
 	c.BindDNSOverUDP = generalConfig.String("bind_dns_over_udp")
 	c.BindDNSOverTCP = generalConfig.String("bind_dns_over_tcp")
 	c.BindDNSOverTLS = generalConfig.String("bind_dns_over_tls")

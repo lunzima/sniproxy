@@ -54,6 +54,45 @@ func TestPortList(t *testing.T) {
 	}
 }
 
+func TestDefaultConfigEnablesPassthrough(t *testing.T) {
+	k := koanf.New(".")
+	if err := k.Load(rawbytes.Provider(defaultConfig), yaml.Parser()); err != nil {
+		t.Fatal(err)
+	}
+	if !k.Bool("transparent.tcp_passthrough") || !k.Bool("transparent.udp_passthrough") {
+		t.Fatalf("default passthrough switches tcp=%v udp=%v, want true/true", k.Bool("transparent.tcp_passthrough"), k.Bool("transparent.udp_passthrough"))
+	}
+}
+
+func TestPassthroughConfigMerge(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		userYAML string
+		wantTCP  bool
+		wantUDP  bool
+	}{
+		{"absent defaults on", "transparent:\n  enabled: true\n", true, true},
+		{"tcp off only", "transparent:\n  enabled: true\n  tcp_passthrough: false\n", false, true},
+		{"udp off only", "transparent:\n  enabled: true\n  udp_passthrough: false\n", true, false},
+		{"both off", "transparent:\n  tcp_passthrough: false\n  udp_passthrough: false\n", false, false},
+	} {
+		k := koanf.New(".")
+		if err := k.Load(rawbytes.Provider(defaultConfig), yaml.Parser()); err != nil {
+			t.Fatal(err)
+		}
+		if err := k.Load(rawbytes.Provider([]byte(tc.userYAML)), yaml.Parser()); err != nil {
+			t.Fatal(err)
+		}
+		tr := k.Cut("transparent")
+		if got := tr.Bool("tcp_passthrough"); got != tc.wantTCP {
+			t.Fatalf("%s: tcp_passthrough=%v, want %v", tc.name, got, tc.wantTCP)
+		}
+		if got := tr.Bool("udp_passthrough"); got != tc.wantUDP {
+			t.Fatalf("%s: udp_passthrough=%v, want %v", tc.name, got, tc.wantUDP)
+		}
+	}
+}
+
 func TestPublicIP(t *testing.T) {
 	detected := func() (string, error) { return "192.0.2.1", nil }
 	unreachable := func() (string, error) { return "", errors.New("network is unreachable") }

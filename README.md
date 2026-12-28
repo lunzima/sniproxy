@@ -30,9 +30,11 @@
 
 透明模式接管原目的端口为 443 的 TCP 和 UDP 流量，通过 Linux TPROXY 转给监听套接字（默认 8443）。TCP 从 TLS ClientHello 读取 SNI；UDP 处理 QUIC v1/v2 的 Initial，支持分片的 ClientHello。目标地址按 SNI 重新解析，不要求与客户端原始目的地址相同。
 
+不是 TLS、没有有效 SNI 的 TCP 流量，以及不是 QUIC v1/v2 Initial 的 UDP 流量，不改写目标，直接透传到客户端连接或发送时的原始目的地址，数据内容保持不变。TCP 最多等待首字节 1 秒，客户端保持静默时按服务端先发的协议处理。已识别为 QUIC Initial 但取不到可用 SNI 或命中 `override` 时，仍按原规则让客户端回退 TCP。`transparent.tcp_passthrough` 和 `transparent.udp_passthrough` 分别控制这两类透传，默认均为 `true`；关闭后对应的不可识别流量按拒绝处理。
+
 - 目标地址由 A/AAAA 查询得到，按 `preferred_version` 交错排列，首选族在前；`ipv4only` / `ipv6only` 不做跨族回退。首选地址不可用时尝试同族和另一族的其他地址。TCP 受并发连接上限和握手期限约束。
 - DNS 结果按域名缓存：首次解析只保留约 1 秒；TCP 完成完整 TLS 握手或 UDP 收到合法 QUIC v1/v2 服务端回复后，延长到自确认起 120 秒。已确认的缓存不会因后续连接失败而缩短，同一域名的并发查询会合并。
-- ACL、`sni_dns_aliases` 和 `override` 在透明路径同样生效。`override` 在 TCP 上使用指定目标，在 QUIC 上让客户端回退到 TCP。
+- ACL、`sni_dns_aliases` 和 `override` 在透明路径的 SNI/QUIC 代理流量上生效。`override` 在 TCP 上使用指定目标，在 QUIC 上让客户端回退到 TCP。原样透传的流量不做 ACL 判定，也不更新 DNS 缓存；透传目标仍检查 `allow_conn_to_local`，本机、私有地址和 `source_addr` 中的地址默认拒绝。
 - 透明模式不支持 `upstream_socks5`。
 
 最小透明模式配置：
@@ -53,6 +55,8 @@ transparent:
   udp_idle_timeout: 90s
   udp_max_sessions: 4096
   tcp_max_connections: 4096
+  tcp_passthrough: true
+  udp_passthrough: true
 ```
 
 透明模式需要 Linux 的 TPROXY 支持，以及 `CAP_NET_ADMIN`、`CAP_NET_RAW` 能力。入口重定向、策略路由和 DNS 改投规则需要按实际网络自行配置。
@@ -116,7 +120,7 @@ dns46 -listen 127.0.0.1:5354 \
 
 ## 已知限制
 
-- 透明模式只处理 TCP/UDP 443；QUIC 只解析 v1/v2，无法取得 SNI 或命中 `override` 时会让客户端回退 TCP，个别客户端可能不回退。
+- 透明模式只处理 TCP/UDP 443；非 TLS 的 TCP 流量和非 QUIC v1/v2 Initial 的 UDP 流量直接透传。QUIC 只代理 v1/v2，无法取得 SNI 或命中 `override` 时会让客户端回退 TCP，个别客户端可能不回退。
 - DNS46 所有纯 AAAA 域名共用一个合成地址；不支持 DoH/DoT；AAAA 查询失败时退回主解析器的原回答。
 - 透明模式的指标只监听配置的 `bind_prometheus` 地址；日志默认写到标准错误或 journald，不负责轮转。
 

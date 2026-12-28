@@ -16,17 +16,23 @@ import (
 
 const (
 	udpReadBufferSize       = 4096
+	udpMaxDatagramSize      = 65535
 	udpControlBufSize       = 256
 	udpAttemptTimeout       = 2 * time.Second
 	udpFallbackBudget       = 8 * time.Second
 	udpProbeTimeout         = 400 * time.Millisecond
 	quicSNIWaitTimeout      = 30 * time.Millisecond
 	udpPendingMaxPackets    = 16
-	udpPendingMaxBytes      = 16 * 1024
+	udpPendingMaxBytes      = 2 * udpMaxDatagramSize
 	udpPendingTotalMaxBytes = 8 * 1024 * 1024
 )
 
 var errUDPRelayClosed = errors.New("udp relay closed")
+
+type udpReplySender interface {
+	send(src, dst netip.AddrPort, payload []byte) error
+	close()
+}
 
 type udpFlowKey struct {
 	client   netip.AddrPort
@@ -34,9 +40,10 @@ type udpFlowKey struct {
 }
 
 type udpSession struct {
-	key        udpFlowKey
-	upstream   *net.UDPConn
-	cacheEntry *dnsCacheEntry
+	key         udpFlowKey
+	upstream    *net.UDPConn
+	cacheEntry  *dnsCacheEntry
+	passthrough bool
 
 	targets       []netip.Addr
 	nextTarget    int
@@ -58,6 +65,13 @@ type udpPending struct {
 var udpReadBufferPool = sync.Pool{
 	New: func() any {
 		b := make([]byte, udpReadBufferSize)
+		return &b
+	},
+}
+
+var udpLargeReadBufferPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, udpMaxDatagramSize)
 		return &b
 	},
 }
@@ -107,7 +121,7 @@ func (s *udpSession) close() {
 type udpRelay struct {
 	s    *transparentServer
 	conn *net.UDPConn
-	raw  *rawUDPReply
+	raw  udpReplySender
 	log  zerolog.Logger
 
 	mu           sync.Mutex
@@ -141,8 +155,8 @@ func newUDPRelay(s *transparentServer, conn *net.UDPConn) (*udpRelay, error) {
 }
 
 func (r *udpRelay) serve() error {
-	bufPtr := udpReadBufferPool.Get().(*[]byte)
-	defer udpReadBufferPool.Put(bufPtr)
+	bufPtr := udpLargeReadBufferPool.Get().(*[]byte)
+	defer udpLargeReadBufferPool.Put(bufPtr)
 	buf := *bufPtr
 	oob := make([]byte, udpControlBufSize)
 	for {
@@ -277,12 +291,12 @@ func (r *udpRelay) waitForQUICSNI(pending *udpPending) (string, error) {
 	}
 }
 
-func (r *udpRelay) dialUDPTarget(target netip.Addr) (*net.UDPConn, error) {
+func (r *udpRelay) dialUDPTarget(target netip.AddrPort) (*net.UDPConn, error) {
 	d := net.Dialer{Timeout: udpAttemptTimeout}
-	if srcIP := r.s.c.pickSrcAddr(singleFamilyVersion(target)); srcIP != nil {
+	if srcIP := r.s.c.pickSrcAddr(singleFamilyVersion(target.Addr())); srcIP != nil {
 		d.LocalAddr = &net.UDPAddr{IP: srcIP}
 	}
-	conn, err := d.Dial("udp", netip.AddrPortFrom(target, 443).String())
+	conn, err := d.Dial("udp", target.String())
 	if err != nil {
 		return nil, err
 	}
@@ -301,7 +315,7 @@ func (r *udpRelay) dialUpstreamUDP(targets []netip.Addr) (*net.UDPConn, netip.Ad
 		if time.Now().After(deadline) {
 			break
 		}
-		upstream, err := r.dialUDPTarget(target)
+		upstream, err := r.dialUDPTarget(netip.AddrPortFrom(target, 443))
 		if err == nil {
 			return upstream, target, i, nil
 		}
@@ -314,7 +328,7 @@ func (r *udpRelay) dialUpstreamUDP(targets []netip.Addr) (*net.UDPConn, netip.Ad
 }
 
 func (r *udpRelay) switchUpstream(sess *udpSession, target netip.Addr) error {
-	upstream, err := r.dialUDPTarget(target)
+	upstream, err := r.dialUDPTarget(netip.AddrPortFrom(target, 443))
 	if err != nil {
 		return err
 	}
@@ -346,7 +360,14 @@ func (r *udpRelay) openSession(key udpFlowKey, pending *udpPending) {
 	firstPkt := pending.first
 	hdr, isInitial, err := parseQUICInitial(firstPkt)
 	if err != nil || !isInitial {
-		r.log.Debug().Err(err).Str("client", key.client.String()).Msg("drop non-initial udp datagram without session")
+		if !r.s.c.Transparent.udpPassthroughEnabled() {
+			r.s.rejected.Inc(1)
+			r.log.Debug().Err(err).Str("client", key.client.String()).Msg("udp passthrough is disabled, drop non-initial datagram without session")
+			return
+		}
+		if r.openPassthroughSession(key, pending) {
+			pendingOwned = false
+		}
 		return
 	}
 
@@ -466,6 +487,66 @@ func (r *udpRelay) openSession(key udpFlowKey, pending *udpPending) {
 	}()
 }
 
+// openPassthroughSession forwards a UDP flow that is not a recognized QUIC
+// v1/v2 Initial to its original destination without touching the DNS cache.
+func (r *udpRelay) openPassthroughSession(key udpFlowKey, pending *udpPending) bool {
+	if isSelf(r.s.c, key.original.Addr()) && !r.s.c.AllowConnToLocal {
+		r.s.rejected.Inc(1)
+		r.log.Debug().Str("client", key.client.String()).Str("original_destination", key.original.String()).Msg("udp passthrough to local destination is disabled")
+		return false
+	}
+	upstream, err := r.dialUDPTarget(key.original)
+	if err != nil {
+		r.s.rejected.Inc(1)
+		r.log.Debug().Err(err).Str("client", key.client.String()).Str("original_destination", key.original.String()).Msg("failed to connect original destination for udp passthrough")
+		return false
+	}
+	sess := &udpSession{key: key, upstream: upstream, passthrough: true}
+	sess.touch()
+	sess.writeMu.Lock()
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		sess.writeMu.Unlock()
+		sess.close()
+		return false
+	}
+	if len(r.sessions) >= r.s.c.Transparent.UDPMaxSessions {
+		r.mu.Unlock()
+		sess.writeMu.Unlock()
+		sess.close()
+		r.s.rejected.Inc(1)
+		r.log.Warn().Msg("udp session limit reached")
+		return false
+	}
+	r.sessions[key] = sess
+	if r.pending[key] == pending {
+		delete(r.pending, key)
+		r.pendingBytes -= pending.bytes
+	}
+	r.mu.Unlock()
+
+	var flushErr error
+	for _, p := range pending.packets {
+		if flushErr = sess.writeLocked(p); flushErr != nil {
+			break
+		}
+	}
+	sess.writeMu.Unlock()
+	if flushErr != nil {
+		r.log.Debug().Err(flushErr).Str("client", key.client.String()).Msg("failed to send udp datagrams to original destination")
+		r.removeSession(key, sess)
+		return true
+	}
+	r.log.Debug().Str("event", "udp_passthrough_opened").Str("client", key.client.String()).Str("original_destination", key.original.String()).Msg("forwarding udp to original destination")
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		r.relayUpstream(key, sess)
+	}()
+	return true
+}
+
 func (r *udpRelay) retryUpstream(sess *udpSession) bool {
 	for sess.nextTarget < len(sess.targets) {
 		select {
@@ -497,8 +578,14 @@ func isQUICServerResponse(pkt []byte) bool {
 }
 
 func (r *udpRelay) relayUpstream(key udpFlowKey, sess *udpSession) {
-	bufPtr := udpReadBufferPool.Get().(*[]byte)
-	defer udpReadBufferPool.Put(bufPtr)
+	var bufPtr *[]byte
+	if sess.passthrough {
+		bufPtr = udpLargeReadBufferPool.Get().(*[]byte)
+		defer udpLargeReadBufferPool.Put(bufPtr)
+	} else {
+		bufPtr = udpReadBufferPool.Get().(*[]byte)
+		defer udpReadBufferPool.Put(bufPtr)
+	}
 	buf := *bufPtr
 	confirmed := false
 	responded := false
@@ -518,12 +605,12 @@ func (r *udpRelay) relayUpstream(key udpFlowKey, sess *udpSession) {
 				}
 				r.s.cache.markFailure(sess.cacheEntry)
 			}
-			r.log.Debug().Err(err).Str("client", key.client.String()).Msg("quic upstream read ended")
+			r.log.Debug().Err(err).Str("client", key.client.String()).Msg("udp upstream read ended")
 			r.removeSession(key, sess)
 			return
 		}
 		if udpDatagramTruncated(flags) {
-			r.log.Debug().Str("client", key.client.String()).Msg("drop oversized quic upstream datagram")
+			r.log.Debug().Str("client", key.client.String()).Msg("drop oversized udp upstream datagram")
 			continue
 		}
 		if !responded {
@@ -539,7 +626,7 @@ func (r *udpRelay) relayUpstream(key udpFlowKey, sess *udpSession) {
 			if !confirmed {
 				r.s.cache.markFailure(sess.cacheEntry)
 			}
-			r.log.Debug().Err(err).Str("client", key.client.String()).Msg("quic raw reply send failed")
+			r.log.Debug().Err(err).Str("client", key.client.String()).Msg("udp raw reply send failed")
 			r.removeSession(key, sess)
 			return
 		}

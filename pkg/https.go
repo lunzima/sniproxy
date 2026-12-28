@@ -27,6 +27,9 @@ const (
 	// tlsRecordTypeHandshake is the TLS content type of a ClientHello record
 	tlsRecordTypeHandshake = 0x16
 
+	// tlsHandshakeTypeClientHello is the handshake message type of a ClientHello
+	tlsHandshakeTypeClientHello = 0x01
+
 	// TLSClientHelloBufferSize fits one full TLS record: header + max payload
 	TLSClientHelloBufferSize = tlsRecordHeaderLength + tlsMaxRecordLength
 
@@ -197,26 +200,54 @@ func handleTLS(c *Config, conn net.Conn, l zerolog.Logger) error {
 	return errors.Join(<-errc, <-errc)
 }
 
-// readClientHello reads the first TLS record from conn into buf.
-// A ClientHello may span several TCP segments (e.g. post-quantum key
-// shares push it past one MSS), so read the 5-byte header, then the
-// exact payload length it announces.
+// readClientHello reads the first TLS ClientHello record from conn into buf.
+// It returns the number of bytes read even on error so callers can forward a
+// rejected or incomplete prefix unchanged.
 func readClientHello(conn net.Conn, buf []byte) (int, error) {
-	if _, err := io.ReadFull(conn, buf[:tlsRecordHeaderLength]); err != nil {
-		return 0, err
+	return readClientHelloWithFirstByteHook(conn, buf, nil)
+}
+
+// readClientHelloWithFirstByteHook optionally adjusts the read deadline after
+// the first byte arrives, so callers can use a short idle wait for protocols
+// where the server speaks first while still allowing a slow ClientHello body.
+func readClientHelloWithFirstByteHook(conn net.Conn, buf []byte, afterFirstByte func() error) (int, error) {
+	read, err := io.ReadFull(conn, buf[:1])
+	if err != nil {
+		return read, err
+	}
+	if afterFirstByte != nil {
+		if err := afterFirstByte(); err != nil {
+			return read, err
+		}
 	}
 	if buf[0] != tlsRecordTypeHandshake {
-		return 0, fmt.Errorf("not a TLS handshake record: type %#x", buf[0])
+		return read, fmt.Errorf("not a TLS handshake record: type %#x", buf[0])
 	}
+
+	headerRest, err := io.ReadFull(conn, buf[1:tlsRecordHeaderLength])
+	if err != nil {
+		return read + headerRest, err
+	}
+	read += headerRest
 
 	length := lengthFromData(buf, 3)
 	n := tlsRecordHeaderLength + length
 	if length == 0 || n > len(buf) {
-		return 0, fmt.Errorf("invalid TLS record length %d", length)
+		return read, fmt.Errorf("invalid TLS record length %d", length)
 	}
 
-	if _, err := io.ReadFull(conn, buf[tlsRecordHeaderLength:n]); err != nil {
-		return 0, err
+	first, err := io.ReadFull(conn, buf[tlsRecordHeaderLength:tlsRecordHeaderLength+1])
+	if err != nil {
+		return read + first, err
+	}
+	read += first
+	if buf[tlsRecordHeaderLength] != tlsHandshakeTypeClientHello {
+		return read, fmt.Errorf("not a TLS ClientHello handshake: type %#x", buf[tlsRecordHeaderLength])
+	}
+
+	rest, err := io.ReadFull(conn, buf[tlsRecordHeaderLength+1:n])
+	if err != nil {
+		return read + rest, err
 	}
 	return n, nil
 }

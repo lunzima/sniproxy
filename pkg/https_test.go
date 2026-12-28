@@ -208,3 +208,34 @@ func TestReadClientHello_Invalid(t *testing.T) {
 		})
 	}
 }
+
+func TestReadClientHelloReturnsPrefixOnError(t *testing.T) {
+	tests := map[string]struct {
+		input     []byte
+		wantBytes int
+	}{
+		"not tls":         {input: []byte("HELLO"), wantBytes: 1},
+		"wrong handshake": {input: []byte{0x16, 0x03, 0x01, 0x00, 0x02, 0x02, 0x00}, wantBytes: 6},
+		"incomplete body": {input: []byte{0x16, 0x03, 0x01, 0x00, 0x10, 0x01, 0x02, 0x03}, wantBytes: 8},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer func() { _ = server.Close() }()
+			go func() {
+				_, _ = client.Write(tc.input)
+				_ = client.Close()
+			}()
+
+			buf := make([]byte, TLSClientHelloBufferSize)
+			n, err := readClientHello(server, buf)
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if n != tc.wantBytes || !bytes.Equal(buf[:n], tc.input[:tc.wantBytes]) {
+				t.Fatalf("readClientHello() read %d bytes %x, want %d bytes %x", n, buf[:n], tc.wantBytes, tc.input[:tc.wantBytes])
+			}
+		})
+	}
+}

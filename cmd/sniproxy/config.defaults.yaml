@@ -82,6 +82,10 @@ transparent:
   udp_idle_timeout: 90s
   udp_max_sessions: 4096
   tcp_max_connections: 4096
+  # Forward TCP streams that are not TLS ClientHello with a valid SNI to the original destination.
+  tcp_passthrough: true
+  # Forward UDP datagrams that are not QUIC v1/v2 Initial to the original destination.
+  udp_passthrough: true
 
 acl:
   # geoip filtering
